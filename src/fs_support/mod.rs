@@ -28,11 +28,36 @@ pub fn atomic_write(target: &Path, content: &[u8]) -> Result<()> {
         .sync_all()
         .with_context(|| format!("failed to flush temp file for {}", target.display()))?;
 
-    temp.persist(target)
-        .with_context(|| format!("failed to replace {}", target.display()))?;
+    #[cfg(windows)]
+    let persist = persist_windows(temp, target);
+    #[cfg(not(windows))]
+    let persist = temp.persist(target);
+    persist.with_context(|| format!("failed to replace {}", target.display()))?;
 
     sync_parent_dir(parent);
     Ok(())
+}
+
+// MoveFileEx can temporarily refuse replacement while another process reads
+// the old ledger record. Retry the same flushed file and preserve atomicity.
+#[cfg(windows)]
+fn persist_windows(mut temp: NamedTempFile, target: &Path) -> Result<File, tempfile::PersistError> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    for delay in [5, 10, 20, 40, 80] {
+        match temp.persist(target) {
+            Err(error)
+                if matches!(
+                    error.error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) =>
+            {
+                temp = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    temp.persist(target)
 }
 
 pub fn sha256(path: &Path) -> Result<String> {

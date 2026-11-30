@@ -25,6 +25,13 @@ checks the persisted identity and refuses while the group is active. Candidate
 lock and sync use the same launch gate. Production sync, recovery sync, and
 smoke tests record the scoped process in the operation ledger before execution.
 
+Production launches and candidate probes set `VIRTUAL_ENV` to the selected
+venv, put its executable directory first on `PATH`, remove the inherited
+active venv's executable directory, and clear `PYTHONHOME`. They set
+`PIP_PYTHON` for pip versions that support interpreter selection. On Windows,
+`PYTHONEXECUTABLE` also points to the venv interpreter so bare `python`
+subprocesses started by CPython use the same environment.
+
 The native quick-test probe recognizes ComfyUI's guarded zero exit from
 `--quick-test-for-ci`. It distinguishes that exit from an early zero exit. Node
 load evidence comes from the structured import summary and the exact canonical

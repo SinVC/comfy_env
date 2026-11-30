@@ -24,27 +24,9 @@ pub fn cmd_tx_run(args: TxRunArgs, root: &ProjectRoot) -> AppResult<()> {
         .find(|p| p.id == args.node_id)
         .ok_or_else(|| AppError::usage(format!("node not registered: {}", args.node_id)))?;
     super::node::validate_group_owner(&plugins, &plugin.group, &plugin.id)?;
-    if state_ledger::load_transactions(root)?.iter().any(|tx| {
-        tx.node_id.as_deref() == Some(&args.node_id) && tx.status == Some(TxStatus::Running)
-    }) {
-        return Err(AppError::usage(format!(
-            "running transaction already exists for {}",
-            args.node_id
-        )));
-    }
-    let comfy = config
-        .paths
-        .comfyui_dir
-        .as_ref()
-        .ok_or_else(|| AppError::usage("config.toml is missing paths.comfyui_dir"))?;
-    let source = source_integration::plugin_install_path(comfy, &NodeId(plugin.id.clone()));
-    if !source.is_dir() {
-        return Err(AppError::usage(format!(
-            "node source missing: {}",
-            source.display()
-        )));
-    }
-    let requirements = read_plugin_requirements(&source.join("requirements.txt"))?;
+    let guard = state_ledger::lock_tx_start(root)?;
+    ensure_node_idle(root, &args.node_id)?;
+    let requirements = current_node_requirements(root, &config, &plugin.id)?;
     let id = state_ledger::next_tx_id()?;
     let candidate = root
         .as_path()
@@ -68,18 +50,8 @@ pub fn cmd_tx_run(args: TxRunArgs, root: &ProjectRoot) -> AppResult<()> {
     prepare_transaction(stage.path(), &GroupName(plugin.group.clone()), &tx)?;
     begin_observation(root, &mut tx, baseline)?;
     let stage_path = stage.persist();
-    let locked = match lock_transaction(&stage_path, &uv, root, &mut tx) {
-        Ok(locked) => locked,
-        Err(error) => {
-            mark_failed(root, &mut tx, &error)?;
-            return Err(error.into());
-        }
-    };
-    if !locked {
-        println!("Transaction needs resolution: {}", tx.id);
-        return Ok(());
-    }
-    observe_candidate(
+    drop(guard);
+    match run_attempt(
         root,
         &config,
         &uv,
@@ -87,20 +59,23 @@ pub fn cmd_tx_run(args: TxRunArgs, root: &ProjectRoot) -> AppResult<()> {
         &stage_path,
         args.timeout.unwrap_or(config.tx.timeout_seconds),
         TxStatus::Completed,
-    )?;
-    println!("Transaction {}: {}", tx.id, tx.status.unwrap());
+    )? {
+        AttemptOutcome::NeedsResolution => println!("Transaction needs resolution: {}", tx.id),
+        AttemptOutcome::Observed => println!("Transaction {}: {}", tx.id, tx.status.unwrap()),
+    }
     Ok(())
 }
 
-pub(crate) fn mark_failed(
-    root: &ProjectRoot,
-    tx: &mut TransactionRecord,
-    error: &anyhow::Error,
-) -> Result<()> {
-    tx.status = Some(TxStatus::Failed);
-    tx.updated_at = Some(state_ledger::now_string()?);
-    tx.logs.failure = Some(format!("{error:#}"));
-    state_ledger::save_transaction(root, tx)
+fn ensure_node_idle(root: &ProjectRoot, id: &str) -> AppResult<()> {
+    if state_ledger::load_transactions(root)?
+        .iter()
+        .any(|tx| tx.node_id.as_deref() == Some(id) && tx.status == Some(TxStatus::Running))
+    {
+        return Err(AppError::usage(format!(
+            "running transaction already exists for {id}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_transaction(
@@ -127,6 +102,13 @@ pub(crate) fn restage_resolution(
     tx: &mut TransactionRecord,
 ) -> AppResult<PathBuf> {
     let _guard = runtime_executor::try_lock_production(&root.pid_file())?;
+    let start_guard = if let Some(id) = &tx.node_id {
+        let guard = state_ledger::lock_tx_start(root)?;
+        ensure_node_idle(root, id)?;
+        Some(guard)
+    } else {
+        None
+    };
     let current = state_ledger::load_transaction(root, &TxId(tx.id.clone()))?;
     if current.status != Some(TxStatus::NeedsResolution) || current.attempt != tx.attempt {
         return Err(AppError::usage(
@@ -139,30 +121,113 @@ pub(crate) fn restage_resolution(
     tx.staged_workdir = platform::to_state_path(stage.path());
     begin_observation(root, tx, baseline)?;
     let stage = stage.persist();
+    drop(start_guard);
     if let Err(error) = remove_tx_artifact(&current.staged_workdir, &root.work_dir()) {
         eprintln!("warning: failed to clean old stage: {error:#}");
     }
     Ok(stage)
 }
 
-pub(crate) fn lock_transaction(
+enum LockOutcome {
+    Locked,
+    NeedsResolution,
+}
+
+pub(crate) enum AttemptOutcome {
+    Observed,
+    NeedsResolution,
+}
+
+pub(crate) fn run_attempt(
+    root: &ProjectRoot,
+    config: &RuntimeConfig,
+    uv: &UvClient,
+    tx: &mut TransactionRecord,
+    stage: &Path,
+    timeout: u32,
+    passed_status: TxStatus,
+) -> Result<AttemptOutcome> {
+    match lock_transaction(stage, uv, root, tx) {
+        Ok(LockOutcome::NeedsResolution) => Ok(AttemptOutcome::NeedsResolution),
+        Ok(LockOutcome::Locked) => {
+            observe_candidate(root, config, uv, tx, stage, timeout, passed_status)?;
+            Ok(AttemptOutcome::Observed)
+        }
+        Err(error) => {
+            tx.status = Some(TxStatus::Failed);
+            tx.updated_at = Some(state_ledger::now_string()?);
+            tx.logs.failure = Some(format!("{error:#}"));
+            state_ledger::save_transaction(root, tx)?;
+            Err(error)
+        }
+    }
+}
+
+fn is_resolution_conflict(stderr: &str) -> bool {
+    let solver_error = stderr.lines().any(|line| {
+        let line = line.trim();
+        let message = line
+            .strip_prefix("error: ")
+            .or_else(|| line.strip_prefix("× "));
+        message.is_some_and(|s| s.starts_with("No solution found when resolving dependencies"))
+    });
+    // uv reports missing packages under the same heading as incompatible
+    // constraints. Its pretty diagnostic can wrap the cause over several lines.
+    let cause = stderr
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "│" | "╰─▶"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    solver_error && !cause.contains("was not found in") && !cause.contains("were not found in")
+}
+
+fn lock_transaction(
     stage: &Path,
     uv: &UvClient,
     root: &ProjectRoot,
     tx: &mut TransactionRecord,
-) -> Result<bool> {
+) -> Result<LockOutcome> {
     let lock = uv.lock_tracked(stage, |process| {
         tx.candidate_process = process;
         state_ledger::save_transaction(root, tx)
     })?;
     if !lock.success {
+        ensure!(
+            is_resolution_conflict(&lock.stderr),
+            "uv lock failed (exit {}): {}",
+            lock.exit_code,
+            lock.stderr
+        );
         tx.conflict_report = Some(state_ledger::write_conflict(root, tx, &lock.stderr)?);
         tx.status = Some(TxStatus::NeedsResolution);
         tx.updated_at = Some(state_ledger::now_string()?);
         state_ledger::save_transaction(root, tx)?;
-        return Ok(false);
+        return Ok(LockOutcome::NeedsResolution);
     }
-    Ok(true)
+    Ok(LockOutcome::Locked)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::is_resolution_conflict;
+
+    #[test]
+    fn classifies_uv_lock_diagnostics() {
+        let heading = "error: No solution found when resolving dependencies";
+        assert!(is_resolution_conflict(&format!(
+            "{heading}\n  cause: Because demo:node depends on probe==1 and probe==2, its requirements are unsatisfiable."
+        )));
+        for diagnostic in [
+            "error: Project `demo` has malformed dependency groups\n  cause: Failed to parse entry in group `node`: `slice3-probe=>1`",
+            "error: Failed to parse: pyproject.toml\n  cause: TOML parse error",
+            "error: Request failed after 3 retries\n  cause: Failed to fetch",
+            &format!("{heading}\n  cause: Because probe was not found in the cache"),
+            "  × No solution found when resolving dependencies:\n  ╰─▶ Because probe was not\n      found in the package registry",
+            "unexpected diagnostic",
+        ] {
+            assert!(!is_resolution_conflict(diagnostic), "{diagnostic}");
+        }
+    }
 }
 
 pub(crate) fn begin_observation(
@@ -183,6 +248,7 @@ pub(crate) fn begin_observation(
     tx.diff = PackageDiff::default();
     tx.core_impact.clear();
     tx.logs = Default::default();
+    tx.conflict_report = None;
     tx.attempt = Some(
         tx.attempt
             .unwrap_or(if tx.created_at.is_some() && tx.updated_at.is_some() {
@@ -199,7 +265,7 @@ pub(crate) fn begin_observation(
     state_ledger::save_transaction(root, tx)
 }
 
-pub(crate) fn observe_candidate(
+fn observe_candidate(
     root: &ProjectRoot,
     config: &RuntimeConfig,
     uv: &UvClient,
@@ -243,7 +309,6 @@ pub(crate) fn observe_candidate(
             "candidate path is outside the transaction's environment or overlaps production"
         );
         tx.staged_truth_sha256 = Some(truth_hashes(stage)?);
-        tx.conflict_report = None;
         tx.pre_freeze = freeze(uv, &root.as_path().join(&config.runtime.prod_env))?;
         state_ledger::save_transaction(root, tx)?;
         observation.outcome = Outcome::SyncFailed;
@@ -540,11 +605,33 @@ pub(crate) fn core_impact(diff: &PackageDiff, config: &RuntimeConfig) -> Vec<Str
         .collect()
 }
 
-fn read_plugin_requirements(path: &Path) -> AppResult<Vec<String>> {
-    if !path.exists() {
-        return Ok(Vec::new());
+fn current_node_requirements(
+    root: &ProjectRoot,
+    config: &RuntimeConfig,
+    id: &str,
+) -> AppResult<Vec<String>> {
+    let comfy = config
+        .paths
+        .comfyui_dir
+        .as_ref()
+        .ok_or_else(|| AppError::usage("config.toml is missing paths.comfyui_dir"))?;
+    let source = source_integration::plugin_install_path(
+        &root.as_path().join(comfy),
+        &NodeId(id.to_owned()),
+    );
+    if !source.is_dir() {
+        return Err(AppError::usage(format!(
+            "node source missing: {}",
+            source.display()
+        )));
     }
-    let contents = fs::read_to_string(path)?;
+    read_plugin_requirements(&source.join("requirements.txt"))
+}
+
+fn read_plugin_requirements(path: &Path) -> AppResult<Vec<String>> {
+    let Some(contents) = crate::fs_support::read_text_if_exists(path)? else {
+        return Ok(Vec::new());
+    };
     let mut specs = Vec::new();
     for (index, line) in contents.lines().enumerate() {
         let value = super::install::requirement_text(line);
@@ -767,6 +854,11 @@ pub fn cmd_tx_promote(args: TxPromoteArgs, root: &ProjectRoot) -> AppResult<()> 
     if tx.plugin_group.as_ref().map(|group| group.0.as_str()) != Some(plugin.group.as_str()) {
         return Err(AppError::usage(
             "node dependency group changed after observation; run a fresh transaction",
+        ));
+    }
+    if current_node_requirements(root, &config, &plugin.id)? != tx.observed_requirements {
+        return Err(AppError::usage(
+            "node requirements changed after observation; run a fresh transaction",
         ));
     }
     let promotion = OperationLink::Promotion {

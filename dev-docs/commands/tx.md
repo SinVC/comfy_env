@@ -10,7 +10,10 @@ contributes an empty dependency group. Copy production truth to a temporary
 stage and retain the stage only after the running transaction and its owner
 identity have been saved. Write the declared requirements to the node group,
 then lock. A resolver conflict records `needs_resolution` and a conflict report
-for [resolve](resolve.md).
+for [resolve](resolve.md). Malformed requirements, unavailable sources, missing
+packages, and unrecognized lock errors fail the attempt with uv's diagnostic
+and a nonzero exit. Initial runs and resolution retries serialize the same-node
+running check and record creation, then release the lock before invoking uv.
 
 Sync a candidate venv from the locked stage. Record both truth hashes and
 production's actual package set. Compare the candidate package set immediately
@@ -49,7 +52,9 @@ override evidence of a live owner or candidate.
 ## `gov tx promote <txid> [--approve-core] [--reason <text>] [--allow-failed-run] [--keep-artifacts]`
 
 Verify the current production truth, staged truth, production package set,
-resolved Python interpreter and node group against the recorded observation. Recompute
+resolved Python interpreter and node group against the recorded observation.
+The installed node directory must still exist and its current requirements
+must match the observed declarations after parsing comments and blank lines. Recompute
 the core impact using the current `policy.core_packages`. Approval is required
 for a nonempty intersection. `--reason` is saved with the promotion.
 

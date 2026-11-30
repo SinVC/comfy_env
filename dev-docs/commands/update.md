@@ -43,7 +43,9 @@ transactions and verified manual confirmation for old records.
 
 ## `gov update promote <txid> [--approve-core] [--reason <text>] [--allow-failed-run] [--keep-artifacts]`
 
-Use the [shared promotion checks](tx.md) and the observed locked snapshot. Apply
+Use the [shared promotion checks](tx.md) and the observed locked snapshot. When
+the transaction records a requirements path and SHA-256, the source file must
+still have that digest. A changed or missing file requires a fresh update run. Apply
 the locked core group and run the production sync and ordinary smoke test. The
 operation commits before the transaction link is written. An interrupted link
 can be repaired by [op recover](ops.md) or by retrying promotion.

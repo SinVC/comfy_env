@@ -125,16 +125,16 @@ impl PythonClient {
     }
 }
 
-pub fn venv_python(venv_root: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        return venv_root.join("Scripts").join("python.exe");
-    }
+pub fn venv_bin_dir(venv_root: &Path) -> PathBuf {
+    venv_root.join(if cfg!(windows) { "Scripts" } else { "bin" })
+}
 
-    #[cfg(not(windows))]
-    {
-        venv_root.join("bin").join("python")
-    }
+pub fn venv_python(venv_root: &Path) -> PathBuf {
+    venv_bin_dir(venv_root).join(if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python"
+    })
 }
 
 pub fn is_absolute(path: &Path) -> bool {

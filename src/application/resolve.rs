@@ -1,3 +1,4 @@
+use super::tx::AttemptOutcome;
 use crate::cli::ResolveArgs;
 use crate::domain::{AppError, AppResult, GroupName, ProjectRoot, TxId, TxKind, TxStatus};
 use crate::state_ledger;
@@ -40,23 +41,7 @@ pub fn cmd_resolve(args: ResolveArgs, root: &ProjectRoot) -> AppResult<()> {
     super::pin::merge_resolution_pins(&mut tx, pins, args.override_requirements)?;
     let stage_path =
         super::tx::restage_resolution(root, &GroupName(plugin.group.clone()), &mut tx)?;
-    let locked = match super::tx::lock_transaction(&stage_path, &uv, root, &mut tx) {
-        Ok(locked) => locked,
-        Err(error) => {
-            super::tx::mark_failed(root, &mut tx, &error)?;
-            return Err(error.into());
-        }
-    };
-    if !locked {
-        println!("Transaction still needs resolution: {}", tx.id);
-        if !args.override_requirements {
-            println!(
-                "Use --override-requirements to explicitly override incompatible requirements."
-            );
-        }
-        return Ok(());
-    }
-    super::tx::observe_candidate(
+    let outcome = super::tx::run_attempt(
         root,
         &config,
         &uv,
@@ -65,6 +50,15 @@ pub fn cmd_resolve(args: ResolveArgs, root: &ProjectRoot) -> AppResult<()> {
         config.tx.timeout_seconds,
         TxStatus::Resolved,
     )?;
+    if let AttemptOutcome::NeedsResolution = outcome {
+        println!("Transaction still needs resolution: {}", tx.id);
+        if !args.override_requirements {
+            println!(
+                "Use --override-requirements to explicitly override incompatible requirements."
+            );
+        }
+        return Ok(());
+    }
     println!("Transaction {}: {}", tx.id, tx.status.unwrap());
     Ok(())
 }

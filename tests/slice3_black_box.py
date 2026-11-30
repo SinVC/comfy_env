@@ -5,12 +5,14 @@ Requires Python >=3.9, Git, and uv.
 """
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 
@@ -148,17 +150,21 @@ def verify(binary, root):
     def read(path):
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def run(node, status, *args):
+    def run(node, status, *args, expected=None, diagnostic=None, env=None):
         previous = set(transactions.glob("*.json"))
         result = subprocess.run([binary, "tx", "run", node, *args], cwd=project,
-                                capture_output=True, text=True, timeout=45)
+                                capture_output=True, text=True, timeout=45, env=env)
         created = set(transactions.glob("*.json")) - previous
         output = result.stdout + result.stderr
         assert len(created) == 1, output
         record = read(created.pop())
         assert record["status"] == status, (record, output)
-        if status == "completed":
-            assert result.returncode == 0, output
+        if expected is None and status in ("completed", "needs_resolution"):
+            expected = 0
+        if expected is not None:
+            assert result.returncode == expected, output
+        if diagnostic:
+            assert diagnostic in result.stderr and diagnostic in record["logs"]["failure"], output
         return record
 
     def current(record):
@@ -194,7 +200,35 @@ def verify(binary, root):
     print("PASS node add, duplicate and occupied destination, checkout cleanup", flush=True)
 
     baseline = truth()
-    first = run("fixture", "completed")
+    requirements = nodes / "fixture" / "requirements.txt"
+    for spec, diagnostic in [("slice3-probe=>1.0", "slice3-probe=>1.0"),
+                             ("missing-fixture-package", "missing-fixture-package")]:
+        write(requirements, spec + "\n")
+        failed_lock = run("fixture", "failed", expected=1, diagnostic=diagnostic)
+        assert not list((state / "conflicts").glob(f'{failed_lock["txid"]}.*'))
+    write(requirements, "slice3-probe==1.0\n")
+
+    prod_env = project / ".venv-prod"
+    bin_dir = "Scripts" if os.name == "nt" else "bin"
+    activated = os.environ | dict(VIRTUAL_ENV=str(prod_env),
+                                  PATH=str(prod_env / bin_dir) + os.pathsep + os.environ["PATH"])
+    isolation = (
+        "import os, subprocess\n"
+        "prefix = Path(sys.prefix).resolve()\n"
+        "assert Path(os.environ['VIRTUAL_ENV']).resolve() == prefix\n"
+        "child = subprocess.check_output(['python', '-c', 'import sys; print(sys.prefix)'], text=True)\n"
+        "assert Path(child.strip()).resolve() == prefix\n"
+    )
+    write_main(main, isolation + f"assert prefix.parent == Path({str(project / '.venv-candidate')!r}).resolve()\n")
+    first = run("fixture", "completed", env=activated)
+    write(main, "import sys\nfrom pathlib import Path\n" + isolation
+          + f"assert prefix == Path({str(prod_env)!r}).resolve()\n")
+    candidate = artifacts(first)[0]
+    result = subprocess.run([binary, "run"], cwd=project, capture_output=True, text=True, timeout=45,
+                            env=activated | dict(VIRTUAL_ENV=str(candidate),
+                                                 PATH=str(candidate / bin_dir) + os.pathsep + activated["PATH"]))
+    assert result.returncode == 0, result.stderr
+    write_main(main, "import slice3_probe\n")
     txid = first["txid"]
     assert all(path.exists() for path in artifacts(first)), first
     assert truth() == baseline
@@ -205,6 +239,12 @@ def verify(binary, root):
     gov("resolve", txid, "--pin", "slice3-probe==1.0", expected=None)
     gov("tx", "promote", txid, expected=None)
     assert truth() == baseline
+    old_registry = registry.read_bytes()
+    requirements.unlink()
+    output = gov("tx", "promote", txid, "--approve-core", expected=None)
+    assert "requirements changed" in output, output
+    assert truth() == baseline and registry.read_bytes() == old_registry
+    write(requirements, "slice3-probe==1.0\n")
     gov("tx", "promote", txid, "--approve-core", "--reason", "offline fixture")
     promoted = expect_status(first, "promoted")
     assert not any(path.exists() for path in artifacts(first)), first
@@ -282,15 +322,34 @@ def verify(binary, root):
     gov("tx", "abort", sync_failure["txid"])
     print("PASS candidate sync failure cannot be promoted", flush=True)
 
-    requirements = nodes / "fixture" / "requirements.txt"
-    write(requirements, "slice3-probe==2.0\n")
+    gate = root / "release-probe"
+    write_main(main, f"import time\nwhile not Path({str(gate)!r}).exists(): time.sleep(.025)\n")
+    previous = set(transactions.glob("*.json"))
+    with ExitStack() as stack:
+        contenders = [stack.enter_context(subprocess.Popen(
+            [binary, "tx", "run", "fixture", "--timeout", "30"], cwd=project,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)) for _ in range(5)]
+        try:
+            deadline = time.monotonic() + 20
+            while sum(p.poll() is not None for p in contenders) < 4:
+                assert time.monotonic() < deadline, "contending transaction starts did not finish"
+                time.sleep(.025)
+        finally:
+            gate.touch()
+        results = [(p.communicate(timeout=45), p.returncode) for p in contenders]
+    assert sum(code == 0 for _, code in results) == 1, results
+    assert all("running transaction already exists" in err for (_, err), code in results if code), results
+    concurrent, = set(transactions.glob("*.json")) - previous
+    assert read(concurrent)["status"] == "completed"
+
+    wheel(wheels, "2.0")
+    write(requirements, "slice3-probe==1.0\nslice3-probe==2.0\n")
     write_main(main, "import slice3_probe\nassert slice3_probe.VERSION == '2.0'\n")
     conflict = run("fixture", "needs_resolution")
     txid = conflict["txid"]
     assert (state / "conflicts" / f"{txid}.json").exists(), conflict
     gov("resolve", txid, "--pin", "slice3-probe>=2.0", expected=None)
-    wheel(wheels, "2.0")
-    resolve_output = gov("resolve", txid, "--pin", "slice3-probe==2.0")
+    resolve_output = gov("resolve", txid, "--pin", "slice3-probe==2.0", "--override-requirements")
     resolved = current(conflict)
     assert resolved["status"] == "resolved", (
         resolved, resolve_output, read(state / "conflicts" / f"{txid}.json")
@@ -315,6 +374,7 @@ def verify(binary, root):
     gov("tx", "abort", txid)
     print("PASS promote sync failure restored truth, registry and production packages", flush=True)
 
+    write(requirements, "slice3-probe==2.0\n")
     smoke_tx = run("fixture", "completed")
     txid = smoke_tx["txid"]
     write(project / "config.toml", smoke_failure)

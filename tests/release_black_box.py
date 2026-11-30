@@ -150,6 +150,8 @@ def resolve_and_promote(f, alternate):
     write_main(f.main, "pass\n")
     write(f.ui / "requirements.txt", "release-dep==1.0\n")
     f.cmd("pin", "add", "slice3-probe==1.0", "--override-requirements")
+    # The package exists, but its only available version cannot satisfy ==1.0.
+    wheel(f.wheels, "2.0", "release-dep")
     f.cmd("tx", "run", "fixture")
     f.cmd("update", "run")
 
@@ -186,6 +188,15 @@ def resolve_and_promote(f, alternate):
         assert json.loads(path.read_bytes())["status"] == "resolved"
         assert [p.read_bytes() for p in truth_files] == baseline
         assert "requires --approve-core" in f.cmd(*promote, tx, expected=1)
+
+        source = (f.ui / "custom_nodes" / "fixture" if plugin else f.ui) / "requirements.txt"
+        saved = source.read_bytes()
+        write(source, "release-dep==2.0\n")
+        output = f.cmd(*promote, tx, "--approve-core", expected=2)
+        assert "requirements changed" in output, output
+        assert json.loads(path.read_bytes())["status"] == "resolved"
+        assert [p.read_bytes() for p in truth_files] == baseline
+        source.write_bytes(saved)
 
         smoke = [
             "-c",

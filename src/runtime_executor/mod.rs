@@ -24,6 +24,30 @@ pub enum StopOutcome {
     NotRunning,
 }
 
+fn apply_venv_env(command: &mut Command, env: &Path) -> Result<()> {
+    let env = std::path::absolute(env)?;
+    let bin = platform::venv_bin_dir(&env);
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let previous_bin = std::env::var_os("VIRTUAL_ENV")
+        .map(|previous| platform::venv_bin_dir(Path::new(&previous)));
+    let paths = std::env::split_paths(&inherited)
+        .filter(|dir| dir != &bin && Some(dir) != previous_bin.as_ref());
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(paths))?;
+    let python = platform::venv_python(&env);
+    // A Windows venv redirects to base python.exe. CreateProcess can find
+    // that executable beside the running process before searching PATH.
+    #[cfg(windows)]
+    command.env("PYTHONEXECUTABLE", &python);
+    command
+        .env("PATH", path)
+        .env("VIRTUAL_ENV", &env)
+        // uv environments may have no pip entry point. A host pip that
+        // supports --python must still operate on the managed interpreter.
+        .env("PIP_PYTHON", python)
+        .env_remove("PYTHONHOME");
+    Ok(())
+}
+
 pub fn run_prod(
     env: &Path,
     comfyui_dir: &Path,
@@ -51,6 +75,7 @@ pub fn run_prod(
             .arg(&python);
         launcher
     };
+    apply_venv_env(&mut command, env)?;
     command
         .arg(comfyui_dir.join("main.py"))
         .args(args)
@@ -372,8 +397,10 @@ pub fn run_candidate(
     let out_file = File::create(stdout)?;
     let err_file = File::create(stderr)?;
     let interrupts = platform::RunInterrupts::install()?;
+    let mut launcher = Command::new(std::env::current_exe()?);
+    apply_venv_env(&mut launcher, env)?;
     let mut process = platform::CandidateProcess::spawn(
-        Command::new(std::env::current_exe()?)
+        launcher
             .arg(CANDIDATE_LAUNCHER)
             .arg(python)
             .args(["-u", "-c", include_str!("probe.py")])

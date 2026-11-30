@@ -423,6 +423,20 @@ pub fn load_conflict(root: &ProjectRoot, id: &TxId) -> Result<Option<ConflictRep
     Ok(Some(serde_json::from_str(&text)?))
 }
 
+pub fn lock_tx_start(root: &ProjectRoot) -> Result<fs::File> {
+    fs::create_dir_all(root.state_dir())?;
+    let path = root.state_dir().join("transactions.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock().context("locking transaction start")?;
+    Ok(file)
+}
+
 pub fn load_transactions(root: &ProjectRoot) -> Result<Vec<TransactionRecord>> {
     read_transactions(root, true)
 }

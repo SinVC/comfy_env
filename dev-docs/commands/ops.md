@@ -22,7 +22,9 @@ owner and any external command have exited.
 - An interrupted or failed applying operation restores from the verified backup.
   Restore the recorded source actions if touched. If production sync was
   attempted, use the old configuration and lock to sync the previous venv, or
-  remove a venv created by the failed operation.
+  remove a venv created by the failed operation. For an existing venv,
+  `restored` means the packages managed by the backed-up lock were synced.
+  Manually installed packages outside that lock can be lost during sync.
 - An already committed operation may still need its promotion or undo link.
   Finish the ledger link without running production sync again.
 - If recovery fails, keep the original error, the recovery error, and the backup.

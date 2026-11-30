@@ -116,6 +116,10 @@ pub fn cmd_install_torch(args: InstallTorchArgs, root: &ProjectRoot) -> AppResul
 pub(crate) fn read_core_requirements(path: &Path) -> AppResult<Vec<String>> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("failed to read requirements file {}", path.display()))?;
+    parse_core_requirements(path, &text)
+}
+
+pub(super) fn parse_core_requirements(path: &Path, text: &str) -> AppResult<Vec<String>> {
     let mut specs = Vec::new();
     for (offset, raw) in text.lines().enumerate() {
         let spec = requirement_text(raw);

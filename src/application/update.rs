@@ -1,3 +1,4 @@
+use super::tx::AttemptOutcome;
 use crate::cli::{
     TxAbortArgs, UpdateInspectArgs, UpdatePromoteArgs, UpdateResolveArgs, UpdateRunArgs,
 };
@@ -32,9 +33,10 @@ pub fn cmd_update_run(args: UpdateRunArgs, root: &ProjectRoot) -> AppResult<()> 
             requirements.display()
         )));
     }
-    let requirements = requirements.canonicalize()?;
-    let specs = super::install::read_core_requirements(&requirements)?;
-    let source_hash = crate::fs_support::sha256(&requirements)?;
+    let requirements = std::path::absolute(requirements)?;
+    let contents = std::fs::read_to_string(&requirements)?;
+    let specs = super::install::parse_core_requirements(&requirements, &contents)?;
+    let source_hash = crate::fs_support::sha256_bytes(contents.as_bytes());
 
     let baseline = super::tx::truth_hashes(root.as_path())?;
     let stage = dependency_sync::create_staged_workdir(root)?;
@@ -61,18 +63,7 @@ pub fn cmd_update_run(args: UpdateRunArgs, root: &ProjectRoot) -> AppResult<()> 
     super::tx::prepare_transaction(stage.path(), &GroupName("core".into()), &tx)?;
     super::tx::begin_observation(root, &mut tx, baseline)?;
     let stage_path = stage.persist();
-    let locked = match super::tx::lock_transaction(&stage_path, &uv, root, &mut tx) {
-        Ok(locked) => locked,
-        Err(error) => {
-            super::tx::mark_failed(root, &mut tx, &error)?;
-            return Err(error.into());
-        }
-    };
-    if !locked {
-        println!("Update needs resolution: {}", tx.id);
-        return Ok(());
-    }
-    super::tx::observe_candidate(
+    match super::tx::run_attempt(
         root,
         &config,
         &uv,
@@ -80,8 +71,10 @@ pub fn cmd_update_run(args: UpdateRunArgs, root: &ProjectRoot) -> AppResult<()> 
         &stage_path,
         args.timeout.unwrap_or(config.tx.timeout_seconds),
         TxStatus::Completed,
-    )?;
-    println!("Update {}: {}", tx.id, tx.status.unwrap());
+    )? {
+        AttemptOutcome::NeedsResolution => println!("Update needs resolution: {}", tx.id),
+        AttemptOutcome::Observed => println!("Update {}: {}", tx.id, tx.status.unwrap()),
+    }
     Ok(())
 }
 
@@ -113,23 +106,7 @@ pub fn cmd_update_resolve(args: UpdateResolveArgs, root: &ProjectRoot) -> AppRes
     super::runtime::configured_entry(root, &config)?;
 
     let stage = super::tx::restage_resolution(root, &GroupName("core".into()), &mut tx)?;
-    let locked = match super::tx::lock_transaction(&stage, &uv, root, &mut tx) {
-        Ok(locked) => locked,
-        Err(error) => {
-            super::tx::mark_failed(root, &mut tx, &error)?;
-            return Err(error.into());
-        }
-    };
-    if !locked {
-        println!("Update still needs resolution: {}", tx.id);
-        if !args.override_requirements {
-            println!(
-                "Use --override-requirements to explicitly override incompatible requirements."
-            );
-        }
-        return Ok(());
-    }
-    super::tx::observe_candidate(
+    let outcome = super::tx::run_attempt(
         root,
         &config,
         &uv,
@@ -138,6 +115,15 @@ pub fn cmd_update_resolve(args: UpdateResolveArgs, root: &ProjectRoot) -> AppRes
         config.tx.timeout_seconds,
         TxStatus::Resolved,
     )?;
+    if let AttemptOutcome::NeedsResolution = outcome {
+        println!("Update still needs resolution: {}", tx.id);
+        if !args.override_requirements {
+            println!(
+                "Use --override-requirements to explicitly override incompatible requirements."
+            );
+        }
+        return Ok(());
+    }
     println!("Update {}: {}", tx.id, tx.status.unwrap());
     Ok(())
 }
@@ -158,6 +144,16 @@ pub fn cmd_update_promote(args: UpdatePromoteArgs, root: &ProjectRoot) -> AppRes
         args.allow_failed_run,
         args.approve_core,
     )?;
+    if let (Some(path), Some(expected)) =
+        (&tx.source_requirements_path, &tx.source_requirements_sha256)
+    {
+        let actual = crate::fs_support::sha256_if_exists(&platform::from_state_path(path))?;
+        if actual.as_ref() != Some(expected) {
+            return Err(AppError::usage(
+                "core requirements changed after observation; run 'gov update run' again",
+            ));
+        }
+    }
     let promotion = OperationLink::Promotion {
         tx_id: TxId(tx.id.clone()),
         reason: args.reason,
